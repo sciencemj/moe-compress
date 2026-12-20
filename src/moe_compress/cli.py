@@ -62,6 +62,17 @@ def resume(out, settings: dict, golds: list[str]) -> list[dict]:
     return recs
 
 
+def gates_sha(model) -> str:
+    """Hash of all router weights (~1.5 MB). Tells checkpoints apart: --model is only a path, and pruning leaves lm_head alone."""
+    import hashlib
+
+    import numpy as np
+    from mlx.utils import tree_flatten
+
+    return hashlib.sha256(b"".join(np.array(v).tobytes() for layer in model.layers
+                                   for _, v in sorted(tree_flatten(layer.mlp.gate.parameters())))).hexdigest()
+
+
 def build_mask(a, model):
     """Keep-mask for --method/--mode/--ratio/--seed; None for --method none."""
     import numpy as np
@@ -71,6 +82,7 @@ def build_mask(a, model):
     L, E, K = len(model.layers), model.layers[0].mlp.gate.weight.shape[0], model.layers[0].mlp.top_k
     if a.method == "none":
         keep = None
+        a.mode, a.ratio, a.seed = None, 0.0, None  # unused; keep the defaults out of settings and SUMMARY
     else:
         score = (np.random.default_rng(a.seed).random((L, E)) if a.method == "random"
                  else prune.scores(stats.load(a.stats), a.method))
@@ -114,7 +126,7 @@ def cmd_eval(a):
         golds = [data.gold_answer(r["answer"]) for r in rows]
         sha = lambda x: hashlib.sha256(x).hexdigest()
         settings = {"model": a.model, "method": a.method, "mode": a.mode, "ratio": a.ratio, "seed": a.seed,
-                    "n": len(rows), "max_tokens": a.max_tokens, "mask": keep is not None and sha(keep.tobytes()),
+                    "n": len(rows), "max_tokens": a.max_tokens, "gates": gates_sha(model), "mask": keep is not None and sha(keep.tobytes()),
                     "prompts": sha(json.dumps([prompts, golds]).encode()), "baseline": sha(json.dumps(base).encode())}
         recs = resume(a.out, settings, golds)
         print(f"{a.out}: {len(recs)} of {len(rows)} rows already done", flush=True)
@@ -174,20 +186,23 @@ def cmd_mmlu(a):
     sha = lambda x: hashlib.sha256(x).hexdigest()
     bias = [b.probe.bias for b in prune.install_probes(model)]
     settings = {"task": "mmlu", "model": a.model, "method": a.method, "mode": a.mode, "ratio": a.ratio, "seed": a.seed,
-                "n": len(rows), "letters": letters, "ref": a.ref,
+                "n": len(rows), "letters": letters, "ref": a.ref, "gates": gates_sha(model),
                 "lm_head": sha(b"".join(np.array(v).tobytes() for _, v in sorted(tree_flatten(model.lm_head.parameters())))),
                 "mask": bias[0] is not None and sha(b"".join(np.array(b).tobytes() for b in bias)),
                 "prompts": sha(json.dumps([prompts, golds]).encode())}
+    if a.ref:
+        ref = np.load(f"{a.ref}.hidden.npy", mmap_mode="r")
+        ref_meta = json.loads(Path(f"{a.ref}.meta.json").read_text())
+        ref_raw = Path(a.ref).read_bytes()
+        if (any(ref_meta[k] != settings[k] for k in ("prompts", "lm_head")) or not ref_raw.endswith(b"\n")
+                or ref_raw.count(b"\n") != len(rows) or ref.shape != (len(rows), model.args.hidden_size)):
+            raise SystemExit(f"{a.ref} is not a complete run on the same questions and lm_head")
+        settings.update(ref_gates=ref_meta.get("gates"), ref_mask=ref_meta["mask"])
     recs = resume(a.out, settings, golds)
     # last hidden state of every question; pruning leaves lm_head alone, so this gives later runs the
     # exact reference logits for KL at 4 KB per question instead of 300 KB
     hidden_path = Path(f"{a.out}.hidden.npy")
-    if a.ref:
-        ref = np.load(f"{a.ref}.hidden.npy", mmap_mode="r")
-        ref_meta = json.loads(Path(f"{a.ref}.meta.json").read_text())
-        if any(ref_meta[k] != settings[k] for k in ("prompts", "lm_head")) or len(Path(a.ref).read_text().splitlines()) != len(rows):
-            raise SystemExit(f"{a.ref} is not a complete run on the same questions and lm_head")
-    else:
+    if not a.ref:
         if recs and not hidden_path.exists():
             raise SystemExit(f"{hidden_path} is missing; use another --out")
         store = np.lib.format.open_memmap(hidden_path, mode="r+" if recs else "w+", dtype=np.float16,

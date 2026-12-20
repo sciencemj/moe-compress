@@ -1,6 +1,7 @@
 import argparse
 import json
 import math
+from pathlib import Path
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -42,10 +43,15 @@ def test_letter_scores_use_full_softmax():
     assert np.allclose(np.exp(lp), [0.1, 0.2, 0.15, 0.05]) and top == 0
 
 
-def run(monkeypatch, out, **kw):
+def run(monkeypatch, out, edit=lambda m: None, **kw):
     import mlx_lm
 
-    monkeypatch.setattr(mlx_lm, "load", lambda name: (make_model(True, dtype=mx.float16), Tok()))
+    def load(name):
+        m = make_model(True, dtype=mx.float16)
+        edit(m)
+        return m, Tok()
+
+    monkeypatch.setattr(mlx_lm, "load", load)
     monkeypatch.setattr(data, "load_dataset", lambda *a, **k: ROWS)
     a = {"model": "m", "method": "none", "mode": "uniform", "ratio": 0.5, "seed": 0, "stats": "", "n": None, "ref": None, "out": str(out)}
     cli.cmd_mmlu(argparse.Namespace(**{**a, **kw}))
@@ -77,12 +83,44 @@ def test_run_resume_and_kl(monkeypatch, tmp_path):
         run(monkeypatch, tmp_path / "pruned.jsonl", ref=str(base), method="random", seed=1)
 
 
-def test_ref_must_be_complete(monkeypatch, tmp_path):
-    base = tmp_path / "base.jsonl"
+@pytest.mark.parametrize("cut", ["row", "torn", "hidden"])
+def test_ref_must_be_complete(monkeypatch, tmp_path, cut):
+    base, out = tmp_path / "base.jsonl", tmp_path / "p.jsonl"
     run(monkeypatch, base)
-    base.write_text("".join(base.read_text().splitlines(keepends=True)[:-1]))
+    if cut == "row":
+        base.write_text("".join(base.read_text().splitlines(keepends=True)[:-1]))
+    elif cut == "torn":
+        base.write_text(base.read_text()[:-5])
+    else:
+        np.save(f"{base}.hidden.npy", np.load(f"{base}.hidden.npy")[:-1])
     with pytest.raises(SystemExit):
-        run(monkeypatch, tmp_path / "p.jsonl", ref=str(base))
+        run(monkeypatch, out, ref=str(base))
+    assert not out.exists() and not Path(f"{out}.meta.json").exists()
+
+
+def swap_experts(m):
+    gate = m.layers[0].mlp.gate
+    gate.weight = gate.weight[::-1]
+
+
+def test_resume_refuses_other_weights_at_same_path(monkeypatch, tmp_path):
+    base, out = tmp_path / "base.jsonl", tmp_path / "p.jsonl"
+    run(monkeypatch, base)
+    with pytest.raises(SystemExit):
+        run(monkeypatch, base, edit=swap_experts)
+    run(monkeypatch, out, ref=str(base))
+    base.unlink()
+    run(monkeypatch, base, edit=swap_experts)  # the reference itself was replaced
+    with pytest.raises(SystemExit):
+        run(monkeypatch, out, ref=str(base))
+
+
+def test_method_none_ignores_mask_flags(monkeypatch, tmp_path):
+    base = tmp_path / "base.jsonl"
+    run(monkeypatch, base, ratio=0.25)
+    meta = json.loads(Path(f"{base}.meta.json").read_text())
+    assert (meta["ratio"], meta["mode"], meta["seed"]) == (0.0, None, None)
+    run(monkeypatch, base, ratio=0.5, mode="global", seed=3)  # resumes
 
 
 def rec(i, subject, pred, **kw):
