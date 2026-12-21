@@ -4,6 +4,18 @@ Domain-aware expert pruning for Qwen MoE (`mlx-community/Qwen1.5-MoE-A2.7B-Chat-
 Removes routed experts by calibration usage on GSM8K and measures how close the pruned model stays to
 the unpruned 4-bit reference. Pruning in the sweep is mask-based (router logit `-inf`); no checkpoints are written.
 
+## Models
+
+Pruned with REAP, experts scored on MMLU `validation`. Accuracy is on all 14,042 MMLU test questions.
+
+| Model | Weights | MMLU |
+|---|---|---|
+| [Unpruned 4-bit](https://huggingface.co/mlx-community/Qwen1.5-MoE-A2.7B-Chat-4bit) | 8.50 GB | 55.0% |
+| [10% of experts removed](https://huggingface.co/sciencemj/Qwen1.5-MoE-A2.7B-Chat-4bit-REAP10-MMLU) | 7.80 GB | 53.3% |
+| [20% of experts removed](https://huggingface.co/sciencemj/Qwen1.5-MoE-A2.7B-Chat-4bit-REAP20-MMLU) | 7.10 GB | 50.9% |
+
+## Usage
+
 ```sh
 uv sync
 uv run pytest -q                                  # tiny random qwen2_moe, no download
