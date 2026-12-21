@@ -10,6 +10,8 @@ uv run pytest -q                                  # tiny random qwen2_moe, no do
 
 # per-expert routing stats on 512 GSM8K train samples -> outputs/stats.npz
 uv run moe-compress stats [--n 512] [--batch-size 4] [--out outputs/stats.npz]
+# the same on the MMLU validation split, without questions that are also in test -> outputs/stats_mmlu.npz
+uv run moe-compress stats --data mmlu
 
 # one pruning point: greedy GSM8K answers + KL; rerun the same command to resume an interrupted --out
 uv run moe-compress eval --method reap --ratio 0.10 --n 1319 --out outputs/x.jsonl

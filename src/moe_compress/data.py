@@ -27,15 +27,22 @@ def gsm8k(split: str, n: int | None = None, seed: int = 0) -> list[dict]:
     return list(ds)
 
 
-def mmlu(n: int | None = None) -> list[dict]:
-    """MMLU test rows in dataset order; with n, about n rows taken evenly from every subject."""
-    rows = list(load_dataset("cais/mmlu", "all", split="test"))
+def mmlu(n: int | None = None, split: str = "test") -> list[dict]:
+    """MMLU rows in dataset order; with n, n rows taken evenly from every subject. Other splits leave
+    out questions that are also in test, so calibration never sees an evaluation question. Choices are
+    not compared: some near-duplicates only reorder or rewrite them."""
+    rows = list(load_dataset("cais/mmlu", "all", split=split))
+    if split != "test":
+        key = lambda r: re.sub(r"\W+", " ", r["question"].lower()).strip()
+        test = {key(r) for r in load_dataset("cais/mmlu", "all", split="test")}
+        total, rows = len(rows), [r for r in rows if key(r) not in test]
+        print(f"MMLU {split}: left out {total - len(rows)} of {total} questions that are also in test", flush=True)
     if n is None:
         return rows
     by: dict[str, list[dict]] = {}
     for r in rows:
         by.setdefault(r["subject"], []).append(r)
-    return [r for i in range(-(-n // len(by))) for rs in by.values() for r in rs[i : i + 1]][:n]
+    return [r for i in range(max(map(len, by.values()))) for rs in by.values() for r in rs[i : i + 1]][:n]
 
 
 def mmlu_prompt(tokenizer, r: dict) -> list[int]:
@@ -62,6 +69,10 @@ def chat_tokens(tokenizer, question: str, answer: str | None = None) -> list[int
 
 def calib_tokens(tokenizer, n: int = 512, seed: int = 0) -> list[list[int]]:
     return [chat_tokens(tokenizer, r["question"], strip_calc(r["answer"])) for r in gsm8k("train", n, seed)]
+
+
+def mmlu_calib_tokens(tokenizer, n: int | None = None) -> list[list[int]]:
+    return [mmlu_prompt(tokenizer, r) for r in mmlu(n, "validation")]
 
 
 def eval_tokens(tokenizer, rows: list[dict]) -> tuple[list[list[int]], list[int]]:

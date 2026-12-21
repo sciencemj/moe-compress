@@ -11,16 +11,24 @@ MODEL = "mlx-community/Qwen1.5-MoE-A2.7B-Chat-4bit"
 def cmd_stats(a):
     import numpy as np
     from mlx_lm import load
+    from mlx_lm.generate import wired_limit
 
     from . import data, stats
 
+    if a.data == "mmlu":
+        a.out = a.out or "outputs/stats_mmlu.npz"
+        if Path(a.out).exists():
+            raise SystemExit(f"{a.out} already exists")
+    else:
+        a.out, a.n = a.out or "outputs/stats.npz", 512 if a.n is None else a.n
     t0 = time.time()
     model, tok = load(a.model)
     print(f"loaded {a.model} in {time.time() - t0:.0f}s", flush=True)
-    seqs = data.calib_tokens(tok, a.n, a.seed)
+    seqs = data.mmlu_calib_tokens(tok, a.n) if a.data == "mmlu" else data.calib_tokens(tok, a.n, a.seed)
     lens = [len(x) for x in seqs]
     print(f"{len(seqs)} calib seqs, {sum(lens)} tokens, mean {sum(lens) / len(lens):.0f} max {max(lens)}", flush=True)
-    s = stats.collect(model, seqs, a.batch_size, tok.pad_token_id or 0, log_every=16)
+    with wired_limit(model):  # see cmd_mmlu
+        s = stats.collect(model, seqs, a.batch_size, tok.pad_token_id or 0, log_every=16)
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     stats.save(s, a.out)
     c = s["counts"]
@@ -256,12 +264,13 @@ def add_mask_args(p, methods=("random", "freq", "wfreq", "reap"), method="freq")
 def main(argv=None):
     p = argparse.ArgumentParser(prog="moe-compress")
     sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("stats", help="collect per-expert routing stats on GSM8K train")
+    s = sub.add_parser("stats", help="collect per-expert routing stats on calibration data")
     s.add_argument("--model", default=MODEL)
-    s.add_argument("--n", type=int, default=512)
-    s.add_argument("--seed", type=int, default=0)
+    s.add_argument("--data", default="gsm8k", choices=["gsm8k", "mmlu"], help="GSM8K train or MMLU validation")
+    s.add_argument("--n", type=int, help="number of questions (default: 512 for gsm8k, all for mmlu)")
+    s.add_argument("--seed", type=int, default=0, help="shuffle seed, gsm8k only")
     s.add_argument("--batch-size", type=int, default=4)
-    s.add_argument("--out", default="outputs/stats.npz")
+    s.add_argument("--out", help="default: outputs/stats.npz, or outputs/stats_mmlu.npz for mmlu")
     s.set_defaults(fn=cmd_stats)
     e = sub.add_parser("eval", help="evaluate one pruning point on GSM8K test (greedy answers + teacher-forced KL)")
     add_mask_args(e, ("none", "random", "freq", "wfreq", "reap"))

@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from conftest import make_model
 
-from moe_compress import cli, data
+from moe_compress import cli, data, stats
 from moe_compress.metrics import letter_scores, mmlu_report
 
 ROWS = [{"question": f"q{i}", "subject": s, "choices": list("wxyz"), "answer": i % 4}
@@ -17,6 +17,8 @@ ROWS = [{"question": f"q{i}", "subject": s, "choices": list("wxyz"), "answer": i
 
 
 class Tok:
+    pad_token_id = 0
+
     def encode(self, s, add_special_tokens=True):
         return ["ABCD".index(s) + 10]
 
@@ -36,6 +38,54 @@ def test_mmlu_sample_covers_subjects(monkeypatch):
     monkeypatch.setattr(data, "load_dataset", lambda *a, **k: ROWS)
     assert data.mmlu() == ROWS
     assert [r["question"] for r in data.mmlu(5)] == ["q0", "q3", "q5", "q1", "q4"]
+
+
+def q(question, subject, choices="wxyz"):
+    return {"question": question, "subject": subject, "choices": list(choices), "answer": 0}
+
+
+TEST = [*ROWS, q("Which gas, if any?", "bio")]
+KEPT = [q("v1", "law"), q("v2", "law"), q("v4", "law"), q("v3", "bio")]
+VAL = [q("q0", "law"), *KEPT, q("q3", "bio", "zyxv"), q("which  gas if any ?", "bio")]  # same, other choices, spacing
+
+
+def by_split(*a, split):
+    return {"test": TEST, "validation": VAL}[split]
+
+
+def test_calibration_uses_validation_without_test_questions(monkeypatch):
+    monkeypatch.setattr(data, "load_dataset", by_split)
+    assert data.mmlu(split="validation") == KEPT
+    assert data.mmlu(split="test") == TEST  # never filtered
+    assert data.mmlu(4, "validation") == [KEPT[0], KEPT[3], KEPT[1], KEPT[2]]  # n is reached although bio has one row
+    tok = Tok()
+    assert data.mmlu_calib_tokens(tok) == [data.mmlu_prompt(tok, r) for r in KEPT]
+
+
+def test_stats_on_mmlu(monkeypatch, tmp_path):
+    import mlx_lm
+
+    monkeypatch.setattr(mlx_lm, "load", lambda name: (make_model(True), Tok()))
+    monkeypatch.setattr(data, "load_dataset", by_split)
+    monkeypatch.chdir(tmp_path)
+    cli.main(["stats", "--data", "mmlu"])
+    s = stats.load("outputs/stats_mmlu.npz")
+    assert s["tokens"] == sum(map(len, data.mmlu_calib_tokens(Tok()))) and not Path("outputs/stats.npz").exists()
+    saved = Path("outputs/stats_mmlu.npz").read_bytes()
+    with pytest.raises(SystemExit):  # never overwrites
+        cli.main(["stats", "--data", "mmlu"])
+    assert Path("outputs/stats_mmlu.npz").read_bytes() == saved
+
+
+def test_stats_defaults_stay_gsm8k(monkeypatch, tmp_path):
+    import mlx_lm
+
+    seen = []
+    monkeypatch.setattr(mlx_lm, "load", lambda name: (make_model(True), Tok()))
+    monkeypatch.setattr(data, "calib_tokens", lambda tok, n, seed: seen.append((n, seed)) or [[1, 2, 3]])
+    monkeypatch.chdir(tmp_path)
+    cli.main(["stats"])
+    assert seen == [(512, 0)] and Path("outputs/stats.npz").exists()
 
 
 def test_letter_scores_use_full_softmax():
@@ -113,6 +163,16 @@ def test_resume_refuses_other_weights_at_same_path(monkeypatch, tmp_path):
     run(monkeypatch, base, edit=swap_experts)  # the reference itself was replaced
     with pytest.raises(SystemExit):
         run(monkeypatch, out, ref=str(base))
+
+
+def test_resume_refuses_other_stats(monkeypatch, tmp_path):
+    out, s = tmp_path / "p.jsonl", stats.collect(make_model(True), [[1, 2, 3, 4, 5]])
+    stats.save(s, tmp_path / "a.npz")
+    stats.save({**s, "counts": -s["counts"]}, tmp_path / "b.npz")  # opposite ranking
+    run(monkeypatch, out, method="freq", stats=str(tmp_path / "a.npz"))
+    run(monkeypatch, out, method="freq", stats=str(tmp_path / "a.npz"))
+    with pytest.raises(SystemExit):
+        run(monkeypatch, out, method="freq", stats=str(tmp_path / "b.npz"))
 
 
 def test_method_none_ignores_mask_flags(monkeypatch, tmp_path):
