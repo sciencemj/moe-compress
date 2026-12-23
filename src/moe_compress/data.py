@@ -7,7 +7,15 @@ import mlx.core as mx
 from datasets import load_dataset
 
 INSTRUCTION = "\nSolve step by step, and end with '#### <number>'."
+TODAY = "December 18, 2024"  # Granite's chat template prints today's date; fixed, near the model's release
 _CALC = re.compile(r"<<[^>]*>>")
+
+
+def _chat(tokenizer, msgs: list[dict], add_generation_prompt: bool = True) -> list[int]:
+    template, kw = getattr(tokenizer, "chat_template", None) or "", {}
+    if "strftime_now" in template:  # a macro of the same name replaces the clock (callables passed in do not reach the template)
+        kw["chat_template"] = "{%- macro strftime_now(_) -%}" + TODAY + "{%- endmacro -%}" + template
+    return tokenizer.apply_chat_template(msgs, add_generation_prompt=add_generation_prompt, tokenize=True, **kw)
 
 
 def strip_calc(answer: str) -> str:
@@ -49,7 +57,7 @@ def mmlu_prompt(tokenizer, r: dict) -> list[int]:
     """Zero-shot chat prompt ending where the assistant's first token (the letter) comes next."""
     choices = "\n".join(f"{letter}. {c}" for letter, c in zip("ABCD", r["choices"]))
     text = f"{r['question']}\n{choices}\nAnswer with only the letter of the correct option (A, B, C or D)."
-    return tokenizer.apply_chat_template([{"role": "user", "content": text}], add_generation_prompt=True, tokenize=True)
+    return _chat(tokenizer, [{"role": "user", "content": text}])
 
 
 def fineweb(n: int, min_chars: int = 500) -> list[str]:
@@ -64,7 +72,7 @@ def chat_tokens(tokenizer, question: str, answer: str | None = None) -> list[int
     msgs = [{"role": "user", "content": question + INSTRUCTION}]
     if answer is not None:
         msgs.append({"role": "assistant", "content": answer})
-    return tokenizer.apply_chat_template(msgs, add_generation_prompt=answer is None, tokenize=True)
+    return _chat(tokenizer, msgs, answer is None)
 
 
 def calib_tokens(tokenizer, n: int = 512, seed: int = 0) -> list[list[int]]:
@@ -76,13 +84,16 @@ def mmlu_calib_tokens(tokenizer, n: int | None = None) -> list[list[int]]:
 
 
 def eval_tokens(tokenizer, rows: list[dict]) -> tuple[list[list[int]], list[int]]:
-    """Teacher-forced eval sequences and their prompt lengths (to score answer tokens only)."""
+    """Teacher-forced eval sequences and their prompt lengths (to score answer tokens only). A sequence stops before
+    the end-of-text token, so that its last position predicts that token and nothing after it is scored."""
+    eos = getattr(tokenizer, "eos_token_ids", ())
     seqs, plens = [], []
     for r in rows:
         prompt = chat_tokens(tokenizer, r["question"])
         full = chat_tokens(tokenizer, r["question"], strip_calc(r["answer"]))
         assert full[: len(prompt)] == prompt, "chat template prompt is not a prefix of the full sequence"
-        seqs.append(full)
+        end = next((i for i in range(len(prompt), len(full)) if full[i] in eos), len(full))
+        seqs.append(full[:end])
         plens.append(len(prompt))
     return seqs, plens
 

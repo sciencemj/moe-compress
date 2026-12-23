@@ -22,7 +22,7 @@ def scores(stats: dict, method: str = "freq") -> np.ndarray:
 
 def keep_mask(score: np.ndarray, ratio: float, mode: str, top_k: int) -> np.ndarray:
     """Bool (layers, experts) keep-mask dropping ~ratio of all routed experts, lowest score first.
-    Every layer keeps >= top_k experts. uniform: same drop count per layer. global: scores
+    Every layer keeps >= top_k experts. uniform: same drop count per layer, an error if that leaves too few. global: scores
     normalized by each layer's sum, then ranked across all layers."""
     L, E = score.shape
     if not 0.0 <= ratio <= 1.0 or not 1 <= top_k <= E:
@@ -30,7 +30,9 @@ def keep_mask(score: np.ndarray, ratio: float, mode: str, top_k: int) -> np.ndar
     cap = E - top_k  # max droppable per layer
     keep = np.ones((L, E), dtype=bool)
     if mode == "uniform":
-        d = min(round(ratio * E), cap)
+        d = round(ratio * E)
+        if d > cap:
+            raise ValueError(f"cannot remove {d} of {E} experts per layer: the router selects {top_k}, so at most {cap} can go")
         for l in range(L):
             keep[l, np.argsort(score[l], kind="stable")[:d]] = False
     elif mode == "global":
@@ -76,6 +78,11 @@ def _slice_rows(module, idx: mx.array):
             setattr(module, name, module[name][idx])
 
 
+def experts_key(model) -> str:
+    """Name of the expert count in the model's config."""
+    return "num_local_experts" if hasattr(model.args, "num_local_experts") else "num_experts"
+
+
 def slice_model(model, keep: np.ndarray):
     """Physically remove experts in place (router rows + switch_mlp expert slices). Per-layer
     expert counts may differ in memory; only uniform counts can be saved for stock mlx-lm."""
@@ -89,20 +96,38 @@ def slice_model(model, keep: np.ndarray):
             _slice_rows(proj, idx)
         b.num_experts = int(keep[l].sum())
     if len(set(keep.sum(1).tolist())) == 1:
-        model.args.num_experts = int(keep[0].sum())
+        setattr(model.args, experts_key(model), int(keep[0].sum()))
     mx.eval(model.parameters())
 
 
 def slice_and_save(model, tokenizer, config: dict, keep: np.ndarray, src, dst):
     """Slice in place and write a checkpoint loadable by stock `mlx_lm.load`. Needs the same
-    expert count in every layer since qwen2_moe config has a single num_experts."""
+    expert count in every layer since the config has a single expert count."""
     from mlx_lm.utils import save
 
     n = set(keep.sum(axis=1).tolist())
     if len(n) != 1:
-        raise ValueError(f"per-layer expert counts differ {sorted(n)}; qwen2_moe config cannot express it")
+        raise ValueError(f"per-layer expert counts differ {sorted(n)}; the config cannot express it")
     slice_model(model, keep)
-    save(dst, src, model, tokenizer, {**config, "num_experts": n.pop()}, donate_model=False)
+    save(dst, src, model, tokenizer, {**config, experts_key(model): n.pop()}, donate_model=False)
+
+
+def quantize_and_save(model, tokenizer, config: dict, bits: int, expert_bits: int, src, dst):
+    """Quantize every weight matrix to `bits` and the routed experts to `expert_bits` (affine, groups of 64), except
+    the routers, which keep their dtype. Replaces the model's own predicate: granitemoe's puts o_proj and router at 8 bits."""
+    from mlx_lm.utils import quantize_model, save
+
+    if "quantization" in config:
+        raise ValueError("already quantized; start from the full-precision model")
+    routers = {id(b.gate) for b in install_probes(model)}
+
+    def predicate(path, module):
+        if id(module) in routers:
+            return False
+        return {"group_size": 64, "bits": expert_bits} if ".switch_mlp." in path and expert_bits != bits else True
+
+    model, config = quantize_model(model, config, 64, bits, quant_predicate=predicate)
+    save(dst, src, model, tokenizer, config, donate_model=False)
 
 
 def expert_bytes(model) -> tuple[int, int]:
@@ -111,7 +136,7 @@ def expert_bytes(model) -> tuple[int, int]:
     from mlx.utils import tree_flatten
 
     total = sum(v.nbytes for _, v in tree_flatten(model.parameters()))
-    b = model.layers[0].mlp
+    b = install_probes(model)[0]
     per = sum(v.nbytes for _, v in tree_flatten(b.switch_mlp.parameters())) // b.gate.weight.shape[0]
     per += sum(v.nbytes for _, v in tree_flatten(b.gate.parameters())) // b.gate.weight.shape[0]
     return total, per

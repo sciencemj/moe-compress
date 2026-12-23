@@ -86,6 +86,8 @@ def test_stats_defaults_stay_gsm8k(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     cli.main(["stats"])
     assert seen == [(512, 0)] and Path("outputs/stats.npz").exists()
+    with pytest.raises(SystemExit):  # another model's stats would be lost
+        cli.main(["stats"])
 
 
 def test_letter_scores_use_full_softmax():

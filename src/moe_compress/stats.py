@@ -1,4 +1,4 @@
-"""Per-expert routing statistics on calibration data, collected by swapping each qwen2_moe MoE
+"""Per-expert routing statistics on calibration data, collected by swapping each qwen2_moe or granitemoe MoE
 block's class for a probed subclass (parameters and their paths stay untouched)."""
 
 import time
@@ -6,9 +6,24 @@ from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
+from mlx_lm.models.granitemoe import GraniteMoeMoE
 from mlx_lm.models.qwen2_moe import Qwen2MoeSparseMoeBlock
 
 from .data import batches
+
+
+def _accumulate(p, inds, scores, y, gates):
+    """Add one forward pass to the statistics in probe `p`. scores: weights applied to the selected experts;
+    y: their un-weighted outputs (..., k, D); gates: weights over all experts."""
+    w = mx.ones(inds.shape[:-1]) if p.valid is None else p.valid.astype(mx.float32)
+    wk = mx.broadcast_to(w[..., None], inds.shape).flatten()
+    idx = inds.flatten()
+    s = scores.astype(mx.float32).flatten()
+    norms = mx.linalg.norm(y.astype(mx.float32), axis=-1).flatten()
+    p.counts = p.counts.at[idx].add(wk)
+    p.gate_sum = p.gate_sum.at[idx].add(s * wk)
+    p.reap_sum = p.reap_sum.at[idx].add(s * norms * wk)
+    p.soft_sum = p.soft_sum + (gates.astype(mx.float32) * w[..., None]).reshape(-1, gates.shape[-1]).sum(0)
 
 
 class ProbedMoE(Qwen2MoeSparseMoeBlock):
@@ -32,29 +47,43 @@ class ProbedMoE(Qwen2MoeSparseMoeBlock):
         y = self.switch_mlp(x, inds)  # (..., k, D) un-weighted expert outputs
 
         if p.collect:
-            w = mx.ones(x.shape[:-1]) if p.valid is None else p.valid.astype(mx.float32)
-            wk = mx.broadcast_to(w[..., None], inds.shape).flatten()
-            idx = inds.flatten()
-            s = scores.astype(mx.float32).flatten()
-            norms = mx.linalg.norm(y.astype(mx.float32), axis=-1).flatten()
-            p.counts = p.counts.at[idx].add(wk)
-            p.gate_sum = p.gate_sum.at[idx].add(s * wk)
-            p.reap_sum = p.reap_sum.at[idx].add(s * norms * wk)
-            p.soft_sum = p.soft_sum + (gates.astype(mx.float32) * w[..., None]).reshape(-1, gates.shape[-1]).sum(0)
+            _accumulate(p, inds, scores, y, gates)
 
         y = (y * scores[..., None]).sum(axis=-2)
         shared = mx.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
         return y + shared
 
 
-def install_probes(model) -> list[ProbedMoE]:
-    """Idempotent: convert every MoE block to ProbedMoE and return them in layer order."""
+class ProbedGraniteMoE(GraniteMoeMoE):
+    """The same for granitemoe, which picks the top k on the logits and applies the softmax to those k only.
+    Its weights over all experts are therefore 0 outside the top k, so soft_sum equals gate_sum."""
+
+    gate = property(lambda self: self.router.layer)
+    top_k = property(lambda self: self.router.top_k)
+
+    def __call__(self, x: mx.array):
+        p, k = self.probe, self.top_k
+        logits = self.gate(x)
+        if p.bias is not None:
+            logits = logits + p.bias.astype(logits.dtype)
+        inds = mx.stop_gradient(mx.argpartition(logits, kth=-k, axis=-1)[..., -k:])
+        scores = mx.softmax(mx.take_along_axis(logits, inds, axis=-1).astype(mx.float32), axis=-1)
+        y = self.switch_mlp(x, inds)
+        if p.collect:
+            _accumulate(p, inds, scores, y, mx.put_along_axis(mx.zeros(logits.shape), inds, scores, axis=-1))
+        return (y * scores[..., None]).sum(axis=-2).astype(y.dtype)
+
+
+PROBED = {Qwen2MoeSparseMoeBlock: ProbedMoE, GraniteMoeMoE: ProbedGraniteMoE}
+
+
+def install_probes(model) -> list:
+    """Idempotent: convert every MoE block to its probed class and return them in layer order."""
     blocks = []
     for layer in model.layers:
-        b = layer.mlp
-        if not isinstance(b, ProbedMoE):
-            assert isinstance(b, Qwen2MoeSparseMoeBlock), type(b)
-            b.__class__ = ProbedMoE
+        b = layer.block_sparse_moe if "block_sparse_moe" in layer else layer.mlp
+        if type(b) not in PROBED.values():
+            b.__class__ = PROBED[type(b)]
             b.probe = SimpleNamespace(bias=None, collect=False, valid=None)
         blocks.append(b)
     return blocks

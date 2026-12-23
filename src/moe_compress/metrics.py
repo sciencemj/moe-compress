@@ -22,11 +22,14 @@ def kl_top1(ref_logits: mx.array, new_logits: mx.array, valid: mx.array) -> tupl
 _NUM = re.compile(r"[-+]?\s*\$?\s*(?:\d[\d,]*(?:\.\d+)?|\.\d+)")
 
 
-def gsm8k_answer(text: str) -> str | None:
-    """Predicted answer, canonicalized ('$1,200.00' -> '1200', '-$15' -> '-15', '.5' -> '0.5'):
-    first number after the last '####', else the last number in the text."""
-    after = _NUM.findall(text.split("####")[-1]) if "####" in text else []
-    nums = after[:1] or _NUM.findall(text)[-1:]
+def gsm8k_answer(text: str, cut: bool = False) -> str | None:
+    """Predicted answer, canonicalized ('$1,200.00' -> '1200', '-$15' -> '-15', '.5' -> '0.5'): first number on the
+    line of the last '####' that has one there, else the last number in the text. With cut (generation stopped at
+    the token limit), a number touching the end of the text is dropped first: it may lack digits."""
+    if cut:
+        text = re.sub(r"[\d.,]+\Z", "", text)
+    lines = [_NUM.findall(part.split("\n")[0]) for part in text.split("####")[1:]]
+    nums = next((n for n in reversed(lines) if n), None) or _NUM.findall(text)[-1:]
     if not nums:
         return None
     try:

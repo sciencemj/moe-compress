@@ -21,7 +21,7 @@ def fake_stats(seed=0):
 
 
 @pytest.mark.parametrize("mode", prune.MODES)
-@pytest.mark.parametrize("ratio", [0.0, 0.3, 0.5, 1.0])
+@pytest.mark.parametrize("ratio", [0.0, 0.3, 0.5, 0.75])
 def test_keep_mask_budget(mode, ratio):
     keep = prune.keep_mask(prune.scores(fake_stats(), "reap"), ratio, mode, K)
     assert keep.shape == (L, E)
@@ -138,6 +138,18 @@ def test_reap_zero_count_is_zero_score():
     st["counts"][0, 3] = 0
     st["reap_sum"][0, 3] = 0
     assert prune.scores(st, "reap")[0, 3] == 0
+
+
+def test_global_ratio_is_capped_by_the_floor():
+    assert (prune.keep_mask(np.ones((L, E)), 1.0, "global", K).sum(1) == K).all()
+
+
+def test_uniform_removal_counts_up_to_the_limit():
+    s = np.random.default_rng(0).random((32, 40))  # Granite's shape, top 8
+    for n in range(33):
+        assert ((~prune.keep_mask(s, n / 40, "uniform", 8)).sum(1) == n).all()
+    with pytest.raises(ValueError, match="cannot remove 33 of 40 experts per layer.*at most 32"):
+        prune.keep_mask(s, 33 / 40, "uniform", 8)
 
 
 @pytest.mark.parametrize("ratio,top_k", [(-0.1, K), (1.1, K), (0.5, 0), (0.5, E + 1)])

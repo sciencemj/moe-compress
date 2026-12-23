@@ -26,6 +26,23 @@ def test_gsm8k_answer():
     assert gsm8k_answer("no number") is None
 
 
+def test_gsm8k_answer_cut_at_the_token_limit():
+    repeat = "so 250\n#### 250\n\nAgain:\n#### 25"
+    assert gsm8k_answer(repeat) == "25" and gsm8k_answer(repeat, cut=True) == "250"
+    # wrong 2500, cut to the gold 250: no longer counted as right
+    assert gsm8k_answer("total 2500\n#### 2500\n#### 250", cut=True) == "2500"
+    assert gsm8k_answer("total 2500\n#### 250", cut=True) == "2500"
+    assert gsm8k_answer("it costs $90,", cut=True) is None and gsm8k_answer("x is 3.\n#### -$1,2", cut=True) == "3"
+    assert gsm8k_answer("#### 18\nThe end", cut=True) == "18" == gsm8k_answer("#### 18\n", cut=True)  # not touching the end
+
+
+def test_gsm8k_answer_needs_a_number_on_the_hash_line():
+    assert gsm8k_answer("#### 135\n\nend with '#### <number>'.\n\n### Instruction 1:\nTom has 7") == "135"
+    assert gsm8k_answer("so it is 42\n#### <number>") == "42"
+    assert gsm8k_answer("#### 290 at first\n#### 490\nDone in 3 steps.") == "490"
+    assert gsm8k_answer("####\n42") == "42"
+
+
 def test_strip_calc_and_gold():
     from moe_compress.data import gold_answer, strip_calc
 
